@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="theme-color" content="#0f172a" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Travel Reminder" />
+  <title>Travel Reminder — Wake me at my stop</title>
+  <link rel="manifest" href="manifest.webmanifest" />
+  <link rel="icon" href="icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="icon.svg" />
+  <link rel="preconnect" href="https://unpkg.com" />
+  <link
+    rel="stylesheet"
+    href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+    integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
+    crossorigin=""
+  />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">🚌</span>
+      <div>
+        <h1>Travel Reminder</h1>
+        <p class="tagline">Get an alarm when you reach your stop</p>
+      </div>
+    </div>
+    <div id="trackingPill" class="pill pill--idle">Idle</div>
+  </header>
+
+  <main class="layout">
+    <section class="panel">
+      <div class="field start-box" id="startBox">
+        <div class="dest-label">Your starting point (current location)</div>
+        <div id="startName" class="dest-name">Detecting your location…</div>
+        <div id="startCoords" class="dest-coords">—</div>
+        <button id="refreshLocBtn" class="btn btn--ghost btn--small" type="button">Use my current location</button>
+      </div>
+
+      <div class="field">
+        <label for="searchInput">Where do you want to go? (city / village)</label>
+        <div class="search-row">
+          <input
+            id="searchInput"
+            type="text"
+            placeholder="e.g. Shirdi, Maharashtra"
+            autocomplete="off"
+          />
+          <button id="searchBtn" class="btn btn--ghost" type="button">Search</button>
+        </div>
+        <ul id="searchResults" class="results" hidden></ul>
+        <p class="hint">Or tap anywhere on the map to drop your destination pin.</p>
+      </div>
+
+      <div class="field">
+        <label for="radiusInput">Alert me <strong id="radiusValue">1.0</strong> km before arrival</label>
+        <input id="radiusInput" type="range" min="0.2" max="10" step="0.1" value="1" />
+        <p class="hint">You'll be alerted when you come within this distance of the destination.</p>
+      </div>
+
+      <div class="field destination-box" id="destinationBox" hidden>
+        <div class="dest-label">Destination set</div>
+        <div id="destinationName" class="dest-name">—</div>
+        <div id="destinationCoords" class="dest-coords">—</div>
+      </div>
+
+      <div class="actions">
+        <button id="startBtn" class="btn btn--primary" type="button" disabled>Start journey</button>
+        <button id="stopBtn" class="btn btn--danger" type="button" hidden>Stop</button>
+        <button id="testBtn" class="btn btn--ghost btn--small" type="button">🔊 Preview alarm sound</button>
+      </div>
+
+      <div class="stats">
+        <div class="stat">
+          <div class="stat-label">Distance left</div>
+          <div id="distanceValue" class="stat-value">—</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">GPS accuracy</div>
+          <div id="accuracyValue" class="stat-value">—</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">Last update</div>
+          <div id="updatedValue" class="stat-value">—</div>
+        </div>
+      </div>
+
+      <p id="statusMsg" class="status-msg"></p>
+    </section>
+
+    <section class="map-wrap">
+      <div id="map"></div>
+    </section>
+  </main>
+
+  <!-- Alarm overlay -->
+  <div id="alarmOverlay" class="alarm" hidden>
+    <div class="alarm-card">
+      <div class="alarm-emoji">⏰</div>
+      <h2>You're almost there!</h2>
+      <p id="alarmText">You have reached near your destination.</p>
+      <button id="dismissBtn" class="btn btn--primary" type="button">Stop alarm</button>
+    </div>
+  </div>
+
+  <footer class="footer">
+    <p id="installHint">
+      <strong>For mobile:</strong> Allow location + notifications, then
+      <strong>Add to Home Screen</strong> and start your journey.
+      You can minimize the app — leave the “Travel Reminder is active” notification
+      until you arrive. Don’t force-close it from recent apps.
+    </p>
+  </footer>
+
+  <script
+    src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+    integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
+    crossorigin=""
+  ></script>
+  <script src="app.js"></script>
+</body>
+</html>
