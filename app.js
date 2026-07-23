@@ -394,6 +394,48 @@ function startGpsWatch() {
   state.pollTimer = setInterval(pollOnce, 15000);
 }
 
+// Re-establish everything after the app was backgrounded, frozen, or discarded.
+// Mobile browsers suspend JS timers + the GPS watch while minimized, so when we
+// come back we must rebuild the watch, timer, wake lock and audio from scratch,
+// then take a fresh fix and check whether we already arrived.
+function resumeTracking() {
+  if (!state.tracking) return;
+
+  // Revive a possibly-dead GPS watch + backup poll timer.
+  startGpsWatch();
+
+  // Re-acquire the wake lock (it is auto-released when the page hides).
+  requestWakeLock();
+
+  // Resume the audio context so the alarm can sound again after suspension.
+  if (state.audioCtx && state.audioCtx.state === "suspended") {
+    state.audioCtx.resume().catch(() => {});
+  }
+
+  // Refresh the persistent notification.
+  if (!state.triggered) {
+    postToSW({
+      type: "SHOW_TRACKING",
+      title: "Travel Reminder is active",
+      body: "Back online — checking your location…",
+    });
+  }
+
+  // Force an immediate fresh fix (bypass cache) and re-check distance.
+  navigator.geolocation.getCurrentPosition(
+    (pos) => {
+      onPosition(pos);
+      // If the alarm already fired while we were away, make sure it is showing.
+      if (state.triggered) {
+        el.alarm.hidden = false;
+        startBeep();
+      }
+    },
+    onError,
+    { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 }
+  );
+}
+
 async function startTracking(fromRestore) {
   if (!state.destination) {
     setStatus("Set a destination first.");
@@ -425,7 +467,8 @@ async function startTracking(fromRestore) {
   el.pill.textContent = "Live tracking";
   el.pill.className = "pill pill--live";
   setStatus(
-    "Tracking active. You can minimize the browser — keep the notification, and don't force-close the app. Best: Add to Home Screen."
+    "Tracking active. For reliable alerts, keep this app open with the screen on. " +
+    "If you minimize it, phone browsers pause GPS — reopen the app and it instantly re-checks your location and alarms if you've arrived."
   );
 
   saveTrip();
@@ -477,25 +520,32 @@ async function restoreTripIfNeeded() {
 }
 
 // ---------- Visibility / lifecycle ----------
+// Mobile browsers freeze/suspend the page (timers + GPS watch) when minimized and
+// may fully discard it. We save state whenever we go away, and fully rebuild
+// tracking whenever we come back, from any of the lifecycle entry points below.
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible" && state.tracking) {
-    // Page came back — re-acquire wake lock and force a fresh GPS fix
-    requestWakeLock();
-    pollOnce();
-    if (state.audioCtx && state.audioCtx.state === "suspended") {
-      state.audioCtx.resume().catch(() => {});
-    }
+  if (document.visibilityState === "visible") {
+    resumeTracking();
+  } else {
+    // Going into the background — persist so we can auto-resume on reopen.
+    if (state.tracking) saveTrip();
   }
 });
 
-window.addEventListener("pageshow", () => {
-  if (state.tracking) {
-    requestWakeLock();
-    pollOnce();
-  }
-});
+// Fired when navigating back to a page restored from the bfcache.
+window.addEventListener("pageshow", resumeTracking);
 
+// Window regained focus (e.g. switched back to the browser/app).
+window.addEventListener("focus", resumeTracking);
+
+// Persist state right before the page is hidden/unloaded.
 window.addEventListener("pagehide", () => {
+  if (state.tracking) saveTrip();
+});
+
+// Page Lifecycle API: 'resume' fires when a frozen/discarded page is brought back.
+document.addEventListener("resume", resumeTracking);
+document.addEventListener("freeze", () => {
   if (state.tracking) saveTrip();
 });
 
