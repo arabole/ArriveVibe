@@ -1,49 +1,119 @@
-# 🚌 Travel Reminder
+# 🚌 Travel Reminder — Android app
 
-A simple location-based reminder web app. Set your destination (city/village), start
-tracking while you travel, and the app sounds an **alarm + notification + vibration**
-when you get close to your stop — so you never miss it while dozing on the bus.
+An offline-friendly location alarm: set your destination, start your journey, and
+the phone sounds a **loud repeating alarm + vibration + notification** when you get
+close to your stop — even when the **screen is locked or the app is minimized**.
 
-## Features
-- 🔎 Search any city/village by name (OpenStreetMap) or tap the map to drop a pin
-- 🎯 Adjustable alert distance (200 m to 10 km before arrival)
-- 📍 Live GPS tracking with distance-to-destination, accuracy, and last-update time
-- ⏰ Loud alarm + browser notification + phone vibration on arrival
-- 📱 Mobile-friendly, works in any modern browser. No install, no backend.
+This was originally a web app. It is now packaged as a **native Android app** using
+[Capacitor](https://capacitorjs.com/) so it can run a real **foreground service** and
+keep using GPS in the background — the one thing a browser tab can never do reliably.
 
-## How to run
+- Free, no Play Store, no accounts, no backend.
+- Reuses the same map / search / UI as the web version (`www/`).
+- Background GPS via `@capacitor-community/background-geolocation` (foreground service).
+- Loud arrival alarm via `@capacitor/local-notifications` (high-importance channel + exact alarms).
 
-It's just static files. Pick any one:
+---
 
-### Option A — open directly
-Double-click `index.html`. (Some browsers restrict GPS on `file://`, so Option B is safer.)
+## How to get the installable APK (free cloud build)
 
-### Option B — run a tiny local server (recommended)
+You don't need Android Studio or any big downloads. GitHub builds the APK for you for free.
+
+### 1. Push this project to a GitHub repo
+From this folder (`c:\travel reminder`):
+
 ```bash
-# Python 3
-python -m http.server 8000
+git add .
+git commit -m "Travel Reminder Android app"
 ```
-Then open `http://localhost:8000` in your browser.
 
-> For GPS on a phone, you need **HTTPS** (or localhost). Easiest free option:
-> deploy the folder to GitHub Pages / Netlify / Vercel and open the HTTPS link on your phone.
+Create an empty repo on github.com (private is fine), then:
 
-## How to use (mobile)
-1. Open the site over **HTTPS** on your phone.
-2. **Add to Home Screen** (Chrome: ⋮ → Install app / Add to Home screen; Safari: Share → Add to Home Screen).
-3. Open the installed app, search your destination (or tap the map).
-4. Set the alert distance (e.g. 1 km before).
-5. Tap **Start journey** and allow **location + notifications**.
-6. You can minimize the app. Leave the “Travel Reminder is active” notification;
-   don’t swipe the app away from Recents. The alarm + notification fires when you’re within range.
+```bash
+git remote add origin https://github.com/<your-username>/travel-reminder.git
+git branch -M main
+git push -u origin main
+```
 
-## Background behaviour
-- Works best when **installed as a PWA** (Add to Home Screen).
-- While tracking, a persistent notification keeps GPS checks alive when minimized.
-- Trip state is saved: if the browser reloads the page, tracking **auto-resumes**.
-- Fully **force-closing** the app/browser still stops GPS (browser limitation). Don’t kill it from Recents.
-- iOS Safari is stricter than Android Chrome; notifications + reopen-to-resume help most there.
+### 2. Let GitHub build it
+- Go to your repo → **Actions** tab.
+- The **Build Android APK** workflow runs automatically on push (you can also
+  click **Run workflow** to start it manually).
+- Wait ~3–5 minutes for it to finish (green check).
 
-## Next step → Native mobile app
-For 100% reliable background GPS even after force-close, a native Android/iOS app
-is the next step. Tell me when you're ready and we'll plan that.
+### 3. Download the APK
+- Open the finished workflow run.
+- Under **Artifacts**, download **`travel-reminder-apk`** (a `.zip`).
+- Unzip it to get **`app-debug.apk`**.
+
+### 4. Install on your Android phone
+- Copy `app-debug.apk` to your phone (USB, Google Drive, email to yourself, etc.).
+- Tap it. Android will ask to **allow installing unknown apps** — allow it for your
+  browser/file manager, then install.
+
+---
+
+## First-time setup on the phone (important for background GPS)
+
+For GPS to keep working when locked, give it the right permissions once:
+
+1. Open **Travel Reminder**.
+2. When asked, allow **Location** — choose **“Allow all the time”** if offered
+   (or **“While using the app”**, which still works because of the foreground service).
+3. Allow **Notifications** (needed for the tracking notification + the alarm).
+4. Go to **Settings → Apps → Travel Reminder → Battery** and set it to
+   **Unrestricted / Don’t optimize**. This stops aggressive phone makers
+   (Xiaomi/Oppo/Samsung/etc.) from killing the app in the background.
+
+---
+
+## Using it
+
+1. Your current location is detected as the starting point.
+2. Search your destination (city/village) or tap the map to drop a pin.
+3. Set how far before arrival you want the alert (e.g. 1 km).
+4. Tap **Start journey**.
+5. A persistent **“Travel Reminder is active”** notification appears — that means
+   the background service is running. **You can now lock your phone or switch apps.**
+6. When you come within your chosen distance, the **loud alarm** fires.
+7. Tap **Stop** to end tracking (or **Stop alarm** on the alert).
+
+> The alarm is delivered as a short burst of high-priority notifications with sound +
+> vibration, so it can wake you even while the screen is off. Opening the app also
+> shows the full-screen alarm overlay.
+
+---
+
+## Updating the app later
+Make changes, then:
+
+```bash
+git add .
+git commit -m "update"
+git push
+```
+
+GitHub rebuilds a new APK automatically. Download and reinstall it (it installs over
+the old one since the app id is the same).
+
+---
+
+## Project layout
+- `www/` — the web app (HTML/CSS/JS, map, search, alarm UI). Runs in the WebView.
+- `android/` — the native Android project generated by Capacitor.
+- `capacitor.config.json` — app id/name, `useLegacyBridge` (keeps background GPS alive past 5 min).
+- `.github/workflows/build-apk.yml` — the free cloud build that produces the APK.
+
+## Building locally (optional, advanced)
+If you ever want to build on your own PC instead of GitHub, you need **JDK 17**
+(your system currently has JDK 24, which Android’s Gradle does not support) and the
+**Android SDK** (platform 34 + build-tools). Then:
+
+```bash
+npm install
+npx cap sync android
+cd android
+gradlew.bat assembleDebug
+```
+
+The APK lands in `android/app/build/outputs/apk/debug/app-debug.apk`.

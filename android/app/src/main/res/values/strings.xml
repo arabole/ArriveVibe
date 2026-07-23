@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Travel Reminder</string>
+    <string name="title_activity_main">Travel Reminder</string>
+    <string name="package_name">com.tushar.travelreminder</string>
+    <string name="custom_url_scheme">com.tushar.travelreminder</string>
+</resources>

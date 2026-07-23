@@ -1,0 +1,14 @@
+# Dependencies
+node_modules/
+
+# Build output
+android/app/build/
+android/build/
+android/.gradle/
+android/local.properties
+android/app/release/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+*.log

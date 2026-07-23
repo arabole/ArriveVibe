@@ -1,0 +1,9 @@
+{
+  "appId": "com.tushar.travelreminder",
+  "appName": "Travel Reminder",
+  "webDir": "www",
+  "android": {
+    "allowMixedContent": true,
+    "useLegacyBridge": true
+  }
+}
