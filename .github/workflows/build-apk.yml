@@ -1,9 +1,9 @@
 name: Build Android APK
 
-# Runs on every push, and can also be started manually from the Actions tab.
+# Runs on every push to these branches, and can also be started manually.
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main, master, apk ]
   workflow_dispatch:
 
 jobs:
