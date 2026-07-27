@@ -35,6 +35,11 @@
 
   <main class="layout">
     <section class="panel">
+      <div class="field setup-box" id="setupBox" hidden>
+        <div class="dest-label">Background reliability</div>
+        <ul id="setupList" class="setup-list"></ul>
+      </div>
+
       <div class="field start-box" id="startBox">
         <div class="dest-label">Your starting point (current location)</div>
         <div id="startName" class="dest-name">Detecting your location…</div>
@@ -72,7 +77,7 @@
       <div class="actions">
         <button id="startBtn" class="btn btn--primary" type="button" disabled>Start journey</button>
         <button id="stopBtn" class="btn btn--danger" type="button" hidden>Stop</button>
-        <button id="testBtn" class="btn btn--ghost btn--small" type="button">🔊 Preview alarm sound</button>
+        <button id="testBtn" class="btn btn--ghost btn--small" type="button">🔊 Test alarm</button>
       </div>
 
       <div class="stats">

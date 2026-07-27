@@ -5,13 +5,37 @@ the phone sounds a **loud repeating alarm + vibration + notification** when you 
 close to your stop — even when the **screen is locked or the app is minimized**.
 
 This was originally a web app. It is now packaged as a **native Android app** using
-[Capacitor](https://capacitorjs.com/) so it can run a real **foreground service** and
-keep using GPS in the background — the one thing a browser tab can never do reliably.
+[Capacitor](https://capacitorjs.com/), and — importantly — the whole journey runs in
+**native Android code**, not in the WebView.
 
 - Free, no Play Store, no accounts, no backend.
 - Reuses the same map / search / UI as the web version (`www/`).
-- Background GPS via `@capacitor-community/background-geolocation` (foreground service).
-- Loud arrival alarm via `@capacitor/local-notifications` (high-importance channel + exact alarms).
+- GPS, the distance check and the alarm all live in an Android **foreground service**.
+- The alarm is a looping **alarm-stream ringtone** plus vibration plus a **full-screen
+  lock-screen alarm**, exactly like a clock app.
+
+### Why the earlier version went quiet when the phone was locked
+
+The old build let the background-geolocation plugin collect GPS fixes but then handed
+each one back to **JavaScript in the WebView** to work out the distance and sound the
+alarm. Android freezes a background WebView the moment the screen turns off (Chromium
+background throttling plus Doze), so those callbacks never ran: no distance check, no
+alarm. The alarm itself was WebAudio + `navigator.vibrate` + JS-scheduled notifications,
+which are equally dead in a frozen WebView.
+
+Google Maps keeps working when locked because its navigation logic is native. This app
+now does the same thing:
+
+| Piece | Where it runs now |
+| --- | --- |
+| GPS fixes | `ArrivalService`, a `location` foreground service holding a partial wake lock |
+| Distance check | `ArrivalService`, on every fix, in Java |
+| Trip state | `SharedPreferences` (survives the process being killed) |
+| Alarm | `AlarmRinger` — looping `MediaPlayer` on the alarm stream + vibration + full-screen `AlarmActivity` |
+| Staying alive | Exact `AlarmManager` wake-up every 2 min, `START_STICKY`, restart on boot and on swipe-away |
+
+The WebView is now only used to pick a destination and to display progress. If Android
+freezes or kills it mid-journey, nothing is lost.
 
 ---
 
@@ -53,17 +77,33 @@ git push -u origin main
 
 ---
 
-## First-time setup on the phone (important for background GPS)
+## First-time setup on the phone
 
-For GPS to keep working when locked, give it the right permissions once:
+Open the app and look at the **Background reliability** checklist at the top of the
+panel. It lists anything that would stop the alarm from ringing while locked, with a
+button to fix each one:
 
-1. Open **Travel Reminder**.
-2. When asked, allow **Location** — choose **“Allow all the time”** if offered
-   (or **“While using the app”**, which still works because of the foreground service).
-3. Allow **Notifications** (needed for the tracking notification + the alarm).
-4. Go to **Settings → Apps → Travel Reminder → Battery** and set it to
-   **Unrestricted / Don’t optimize**. This stops aggressive phone makers
-   (Xiaomi/Oppo/Samsung/etc.) from killing the app in the background.
+- Phone location (GPS) switched off
+- Location access not granted
+- Location not set to **“Allow all the time”**
+- Notifications blocked
+- **Battery optimisation** still on — the big one on Xiaomi / Oppo / Vivo / Realme /
+  Samsung, which kill background apps aggressively
+- Full-screen lock-screen alarm not allowed (Android 14+)
+
+When the list turns green it says *“Ready — the alarm will ring even with the phone
+locked.”*
+
+On heavily customised ROMs (MIUI, ColorOS, Funtouch, One UI) also turn on
+**Autostart / Auto-launch** for Travel Reminder in the phone's own security app, and
+lock the app in the recents screen. Android has no API for those, so they have to be
+done by hand.
+
+### Verify it before you rely on it
+
+Tap **🔊 Test alarm**. That fires the *real* alarm, not a preview. Lock your phone and
+confirm you get the loud ringtone, the vibration and the full-screen alarm over the
+lock screen. Tap **Stop alarm** to end it.
 
 ---
 
@@ -78,9 +118,10 @@ For GPS to keep working when locked, give it the right permissions once:
 6. When you come within your chosen distance, the **loud alarm** fires.
 7. Tap **Stop** to end tracking (or **Stop alarm** on the alert).
 
-> The alarm is delivered as a short burst of high-priority notifications with sound +
-> vibration, so it can wake you even while the screen is off. Opening the app also
-> shows the full-screen alarm overlay.
+> The alarm is your phone's alarm ringtone on a loop, on the alarm audio stream, so it
+> plays at alarm volume even if the ringer is silent and the screen is off. It arrives
+> with vibration and a full-screen alarm over the lock screen. It stops itself after
+> 10 minutes if you never dismiss it.
 
 ---
 
@@ -99,9 +140,15 @@ the old one since the app id is the same).
 ---
 
 ## Project layout
-- `www/` — the web app (HTML/CSS/JS, map, search, alarm UI). Runs in the WebView.
-- `android/` — the native Android project generated by Capacitor.
-- `capacitor.config.json` — app id/name, `useLegacyBridge` (keeps background GPS alive past 5 min).
+- `www/` — the web UI (map, search, progress display, reliability checklist).
+- `android/app/src/main/java/com/tushar/travelreminder/` — the native half:
+  - `ArrivalService` — foreground service: GPS, distance check, ongoing notification, watchdog.
+  - `AlarmRinger` — the alarm sound, vibration and lock-screen notification.
+  - `AlarmActivity` — full-screen alarm shown over the lock screen.
+  - `Trip` — the journey, persisted in `SharedPreferences`.
+  - `TravelReminderPlugin` — the Capacitor bridge the web UI talks to.
+  - `ControlReceiver` / `BootReceiver` — notification buttons, Doze wake-ups, restart after reboot.
+- `capacitor.config.json` — app id/name and `useLegacyBridge`.
 - `.github/workflows/build-apk.yml` — the free cloud build that produces the APK.
 
 ## Building locally (optional, advanced)

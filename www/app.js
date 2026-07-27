@@ -16,11 +16,18 @@ const state = {
   vibrateTimer: null,
   wakeLock: null,
   userMarker: null,
-  userCircle: null,
   swReg: null,
-  bgWatcherId: null,      // native background-geolocation watcher id
-  alarmNotifIds: [],      // scheduled native alarm notification ids
+  nativeSyncTimer: null,  // periodic getState() poll while the app is on screen
+  nativeHealth: null,     // last reported background-reliability report
+  radiusFromNative: false,
 };
+
+// Search results carry the full "Street, Area, City, District, State, Country"
+// name, which is unreadable in a notification.
+function shortName(name) {
+  if (!name) return "your destination";
+  return name.split(",").slice(0, 2).join(",").trim();
+}
 
 // ---------- Elements ----------
 const el = {
@@ -47,67 +54,19 @@ const el = {
   alarmText: document.getElementById("alarmText"),
   dismissBtn: document.getElementById("dismissBtn"),
   installHint: document.getElementById("installHint"),
+  setupBox: document.getElementById("setupBox"),
+  setupList: document.getElementById("setupList"),
 };
 
 // ---------- Native (Capacitor) integration ----------
-// When running inside the installed Android app, we use native plugins so GPS
-// keeps running via a foreground service even when the phone is locked or the
-// app is minimized — the exact thing a browser tab cannot do.
+// Inside the installed Android app every part of the journey — GPS, the distance
+// check and the alarm — runs in a native foreground service. Android freezes this
+// WebView as soon as the screen turns off, so nothing below may be on the critical
+// path: this code only sets the trip up and displays progress while it is visible.
 const IS_NATIVE = !!(window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform());
-let BackgroundGeolocation = null;
-let LocalNotifications = null;
-if (window.Capacitor && typeof window.Capacitor.registerPlugin === "function") {
-  try { BackgroundGeolocation = window.Capacitor.registerPlugin("BackgroundGeolocation"); } catch (e) {}
-  try { LocalNotifications = window.Capacitor.registerPlugin("LocalNotifications"); } catch (e) {}
-}
-
-// Adapt a native location object into the shape onPosition() expects.
-function handleNativeLocation(location, error) {
-  if (error) {
-    if (error.code === "NOT_AUTHORIZED") {
-      setStatus('Location permission is required. Please allow location access (ideally "Allow all the time") in Settings.');
-      if (BackgroundGeolocation && BackgroundGeolocation.openSettings) BackgroundGeolocation.openSettings();
-    } else {
-      setStatus("Location error: " + (error.message || error.code || "unknown"));
-    }
-    return;
-  }
-  if (!location) return;
-  onPosition({
-    coords: {
-      latitude: location.latitude,
-      longitude: location.longitude,
-      accuracy: location.accuracy,
-    },
-  });
-}
-
-// One-shot native location fix (used to set the starting point).
-function nativeGetCurrentPosition(cb) {
-  if (!BackgroundGeolocation) return;
-  let done = false;
-  let id = null;
-  const finish = (loc, err) => {
-    if (done) return;
-    done = true;
-    if (id) BackgroundGeolocation.removeWatcher({ id }).catch(() => {});
-    cb(loc, err);
-  };
-  BackgroundGeolocation.addWatcher({ requestPermissions: true, stale: true }, (loc, err) => {
-    if (loc) finish(loc, null);
-    else if (err) finish(null, err);
-  }).then((wid) => {
-    id = wid;
-    setTimeout(() => finish(null, { code: "TIMEOUT", message: "timed out" }), 20000);
-  }).catch(() => {});
-}
-
-async function ensureNotifPermission() {
-  if (!LocalNotifications) return;
-  try {
-    const perm = await LocalNotifications.checkPermissions();
-    if (perm.display !== "granted") await LocalNotifications.requestPermissions();
-  } catch (e) {}
+let TravelReminder = null;
+if (IS_NATIVE && window.Capacitor && typeof window.Capacitor.registerPlugin === "function") {
+  try { TravelReminder = window.Capacitor.registerPlugin("TravelReminder"); } catch (e) {}
 }
 
 // ---------- Map ----------
@@ -144,6 +103,7 @@ function setStatus(msg) {
 }
 
 function saveTrip() {
+  if (IS_NATIVE) return; // the native service owns the trip
   try {
     if (!state.tracking || !state.destination) {
       localStorage.removeItem(STORAGE_KEY);
@@ -183,6 +143,7 @@ function clearTrip() {
 }
 
 async function postToSW(message) {
+  if (IS_NATIVE) return;
   try {
     const reg = state.swReg || (await navigator.serviceWorker?.ready);
     if (reg?.active) reg.active.postMessage(message);
@@ -243,17 +204,24 @@ async function setStart(lat, lng) {
   } catch (e) { /* keep generic label */ }
 }
 
-function detectStart() {
-  if (IS_NATIVE && BackgroundGeolocation) {
+async function detectStart() {
+  if (IS_NATIVE && TravelReminder) {
     el.startName.textContent = "Detecting your location…";
-    nativeGetCurrentPosition((loc, err) => {
-      if (loc) {
-        setStart(loc.latitude, loc.longitude);
-      } else {
-        el.startName.textContent = "Couldn't get location — allow access & retry";
-        setStatus('Location permission is required. Please allow it in Settings.');
+    try {
+      const granted = await TravelReminder.requestLocationPermission();
+      if (!granted.health.location) {
+        el.startName.textContent = "Location access is off — tap to allow";
+        setStatus("Travel Reminder needs location access to track your journey.");
+        return;
       }
-    });
+      const loc = await TravelReminder.getCurrentPosition();
+      setStart(loc.lat, loc.lng);
+      setStatus("");
+    } catch (err) {
+      el.startName.textContent = "Couldn't get location — check GPS & retry";
+      setStatus((err && err.message) || "Could not get a location fix.");
+    }
+    refreshNativeState();
     return;
   }
   if (!("geolocation" in navigator)) {
@@ -306,7 +274,7 @@ async function doSearch() {
   }
 }
 
-// ---------- Alarm ----------
+// ---------- Alarm (browser fallback only; the app rings natively) ----------
 function startBeep() {
   try {
     state.audioCtx = state.audioCtx || new (window.AudioContext || window.webkitAudioContext)();
@@ -345,41 +313,10 @@ function stopBeep() {
   if (navigator.vibrate) navigator.vibrate(0);
 }
 
-// Native loud alarm: schedule a burst of high-importance notifications (with
-// sound + vibration) into the near future. Scheduling several ahead of time
-// means the OS keeps alerting even if the WebView's JS is asleep while locked.
-async function fireNativeAlarm(distanceKm) {
-  if (!LocalNotifications) return;
-  try {
-    await ensureNotifPermission();
-    await LocalNotifications.createChannel({
-      id: "arrival-alarm",
-      name: "Arrival Alarm",
-      description: "Loud alarm when you reach your stop",
-      importance: 5,
-      visibility: 1,
-      vibration: true,
-      lights: true,
-    });
-    const name = state.destination.name;
-    const body = `You're within ${fmtDistance(distanceKm)} of ${name}. Time to get ready!`;
-    const base = Date.now();
-    const notifs = [];
-    state.alarmNotifIds = [];
-    for (let i = 0; i < 20; i++) {
-      const id = 30001 + i;
-      state.alarmNotifIds.push(id);
-      notifs.push({
-        id,
-        title: "⏰ Almost at your stop!",
-        body,
-        channelId: "arrival-alarm",
-        schedule: { at: new Date(base + i * 3000) },
-        autoCancel: true,
-      });
-    }
-    await LocalNotifications.schedule({ notifications: notifs });
-  } catch (e) { /* notifications unavailable */ }
+function showAlarmOverlay(distanceKm, name) {
+  el.alarmText.textContent =
+    `You are within ${fmtDistance(distanceKm)} of ${name}. Time to get ready!`;
+  el.alarm.hidden = false;
 }
 
 function triggerAlarm(distanceKm) {
@@ -389,11 +326,8 @@ function triggerAlarm(distanceKm) {
 
   const name = state.destination.name;
   const body = `You're within ${fmtDistance(distanceKm)} of ${name}.`;
-  el.alarmText.textContent = `You are within ${fmtDistance(distanceKm)} of ${name}. Time to get ready!`;
-  el.alarm.hidden = false;
+  showAlarmOverlay(distanceKm, name);
   startBeep();
-
-  if (IS_NATIVE) fireNativeAlarm(distanceKm);
 
   // Service Worker notification survives better when the tab is minimized
   postToSW({
@@ -417,17 +351,16 @@ function triggerAlarm(distanceKm) {
 function dismissAlarm() {
   el.alarm.hidden = true;
   stopBeep();
-  postToSW({ type: "CLEAR_NOTIFICATIONS" });
-  if (IS_NATIVE && LocalNotifications && state.alarmNotifIds.length) {
-    LocalNotifications.cancel({
-      notifications: state.alarmNotifIds.map((id) => ({ id })),
-    }).catch(() => {});
-    state.alarmNotifIds = [];
+  if (IS_NATIVE && TravelReminder) {
+    TravelReminder.stopAlarm().then(applyNativeState).catch(() => {});
+    return;
   }
+  postToSW({ type: "CLEAR_NOTIFICATIONS" });
 }
 
-// ---------- Wake Lock (keeps screen/process alive longer while tracking) ----------
+// ---------- Wake Lock (browser fallback only) ----------
 async function requestWakeLock() {
+  if (IS_NATIVE) return; // the service holds a real CPU wake lock instead
   if (!("wakeLock" in navigator)) return;
   try {
     state.wakeLock = await navigator.wakeLock.request("screen");
@@ -447,17 +380,19 @@ async function releaseWakeLock() {
 }
 
 // ---------- Tracking ----------
-function onPosition(pos) {
-  const { latitude, longitude, accuracy } = pos.coords;
-
-  // update user marker
+function updateUserMarker(lat, lng) {
   if (!state.userMarker) {
-    state.userMarker = L.circleMarker([latitude, longitude], {
+    state.userMarker = L.circleMarker([lat, lng], {
       radius: 8, color: "#38bdf8", fillColor: "#38bdf8", fillOpacity: 0.9,
     }).addTo(map);
   } else {
-    state.userMarker.setLatLng([latitude, longitude]);
+    state.userMarker.setLatLng([lat, lng]);
   }
+}
+
+function onPosition(pos) {
+  const { latitude, longitude, accuracy } = pos.coords;
+  updateUserMarker(latitude, longitude);
 
   el.accuracy.textContent = accuracy ? Math.round(accuracy) + " m" : "—";
   el.updated.textContent = new Date().toLocaleTimeString();
@@ -490,8 +425,7 @@ function onError(err) {
 }
 
 function pollOnce() {
-  if (!state.tracking) return;
-  if (IS_NATIVE) return; // native watcher already delivers updates in background
+  if (!state.tracking || IS_NATIVE) return;
   navigator.geolocation.getCurrentPosition(onPosition, onError, {
     enableHighAccuracy: true,
     maximumAge: 10000,
@@ -500,27 +434,7 @@ function pollOnce() {
 }
 
 function startGpsWatch() {
-  // Native path: a single background watcher backed by a foreground service.
-  // This is what keeps GPS alive when the screen is locked / app minimized.
-  if (IS_NATIVE && BackgroundGeolocation) {
-    if (state.bgWatcherId) return; // already watching — don't add duplicates
-    BackgroundGeolocation.addWatcher(
-      {
-        backgroundMessage: "Tracking your journey — you'll be alarmed near your stop.",
-        backgroundTitle: "Travel Reminder is active",
-        requestPermissions: true,
-        stale: false,
-        distanceFilter: 20,
-      },
-      handleNativeLocation
-    ).then((id) => {
-      state.bgWatcherId = id;
-    }).catch(() => {
-      setStatus("Could not start background tracking. Please allow location permission.");
-    });
-    return;
-  }
-
+  if (IS_NATIVE) return; // the native service is the only GPS source in the app
   if (state.watchId != null) {
     navigator.geolocation.clearWatch(state.watchId);
     state.watchId = null;
@@ -536,57 +450,189 @@ function startGpsWatch() {
   state.pollTimer = setInterval(pollOnce, 15000);
 }
 
-// Re-establish everything after the app was backgrounded, frozen, or discarded.
-// Mobile browsers suspend JS timers + the GPS watch while minimized, so when we
-// come back we must rebuild the watch, timer, wake lock and audio from scratch,
-// then take a fresh fix and check whether we already arrived.
-function resumeTracking() {
-  if (!state.tracking) return;
+// ---------- Native state sync ----------
+// Everything below is display only. The native service has already done the work
+// by the time we read it, which is why locking the phone no longer matters.
+function setTrackingUi(active) {
+  state.tracking = active;
+  el.startBtn.hidden = active;
+  el.stopBtn.hidden = !active;
+  el.pill.textContent = active ? "Live tracking" : "Idle";
+  el.pill.className = active ? "pill pill--live" : "pill pill--idle";
+}
 
-  // On native, the foreground-service watcher never dies while tracking, so we
-  // just make sure it exists and let it keep delivering updates. No need to
-  // rebuild timers / wake locks / audio like the browser does.
-  if (IS_NATIVE) {
-    startGpsWatch();
-    if (state.triggered) {
-      el.alarm.hidden = false;
-      startBeep();
-    }
+function applyNativeState(s) {
+  if (!s) return;
+
+  if (s.destination && (!state.destination
+      || Math.abs(state.destination.lat - s.destination.lat) > 1e-7
+      || Math.abs(state.destination.lng - s.destination.lng) > 1e-7)) {
+    setDestination(s.destination.lat, s.destination.lng, s.destination.name);
+  }
+
+  // Adopt the running trip's radius once on load; after that the slider is the
+  // source of truth so a poll can't yank it back while the user is dragging it.
+  if (s.active && !state.radiusFromNative && typeof s.radiusKm === "number") {
+    state.radiusFromNative = true;
+    state.radiusKm = s.radiusKm;
+    el.radius.value = s.radiusKm;
+    el.radiusValue.textContent = s.radiusKm.toFixed(1);
+  }
+  if (!s.active) state.radiusFromNative = false;
+
+  setTrackingUi(!!s.active);
+
+  if (typeof s.lat === "number" && typeof s.lng === "number") updateUserMarker(s.lat, s.lng);
+  if (typeof s.distanceKm === "number") el.distance.textContent = fmtDistance(s.distanceKm);
+  if (typeof s.accuracy === "number" && s.accuracy >= 0) {
+    el.accuracy.textContent = Math.round(s.accuracy) + " m";
+  }
+  if (s.updatedAt) el.updated.textContent = new Date(s.updatedAt).toLocaleTimeString();
+
+  state.triggered = !!s.triggered;
+  if (s.triggered) {
+    // The native alarm is already sounding; the overlay is just the on-screen half.
+    showAlarmOverlay(s.distanceKm, s.destination ? s.destination.name : "your destination");
+  } else if (!s.ringing) {
+    el.alarm.hidden = true;
+  }
+
+  renderHealth(s.health);
+}
+
+async function refreshNativeState() {
+  if (!IS_NATIVE || !TravelReminder) return;
+  try {
+    applyNativeState(await TravelReminder.getState());
+  } catch (e) { /* plugin not ready yet */ }
+}
+
+function startNativeSync() {
+  if (!IS_NATIVE) return;
+  if (state.nativeSyncTimer) clearInterval(state.nativeSyncTimer);
+  // Events cover the normal case; this poll catches anything missed while the
+  // WebView was frozen in the background.
+  state.nativeSyncTimer = setInterval(() => {
+    if (document.visibilityState === "visible") refreshNativeState();
+  }, 3000);
+}
+
+// ---------- Background reliability checklist ----------
+const HEALTH_ITEMS = [
+  {
+    key: "locationServices",
+    label: "Phone location (GPS) is switched off",
+    action: "Turn on",
+    run: () => TravelReminder.openLocationSettings(),
+  },
+  {
+    key: "location",
+    label: "Location access is not granted",
+    action: "Allow",
+    run: () => TravelReminder.requestLocationPermission(),
+  },
+  {
+    key: "backgroundLocation",
+    label: "Location is not set to “Allow all the time”",
+    action: "Fix",
+    run: () => TravelReminder.requestBackgroundLocationPermission()
+      .catch(() => TravelReminder.openAppSettings()),
+  },
+  {
+    key: "notifications",
+    label: "Notifications are blocked — you won’t see the alarm",
+    action: "Allow",
+    run: () => TravelReminder.requestNotificationPermission(),
+  },
+  {
+    key: "batteryUnrestricted",
+    label: "Battery optimisation can kill tracking while locked",
+    action: "Fix",
+    run: () => TravelReminder.requestIgnoreBatteryOptimizations(),
+  },
+  {
+    key: "fullScreenAlarm",
+    label: "Full-screen alarm on the lock screen is not allowed",
+    action: "Allow",
+    run: () => TravelReminder.openFullScreenIntentSettings(),
+  },
+];
+
+function renderHealth(health) {
+  if (!IS_NATIVE || !el.setupBox || !health) return;
+  state.nativeHealth = health;
+
+  const problems = HEALTH_ITEMS.filter((item) => health[item.key] === false);
+  el.setupList.innerHTML = "";
+
+  if (!problems.length) {
+    const li = document.createElement("li");
+    li.className = "setup-ok";
+    li.textContent = "Ready — the alarm will ring even with the phone locked.";
+    el.setupList.appendChild(li);
+    el.setupBox.hidden = false;
     return;
   }
 
-  // Revive a possibly-dead GPS watch + backup poll timer.
-  startGpsWatch();
-
-  // Re-acquire the wake lock (it is auto-released when the page hides).
-  requestWakeLock();
-
-  // Resume the audio context so the alarm can sound again after suspension.
-  if (state.audioCtx && state.audioCtx.state === "suspended") {
-    state.audioCtx.resume().catch(() => {});
-  }
-
-  // Refresh the persistent notification.
-  if (!state.triggered) {
-    postToSW({
-      type: "SHOW_TRACKING",
-      title: "Travel Reminder is active",
-      body: "Back online — checking your location…",
+  problems.forEach((item) => {
+    const li = document.createElement("li");
+    const text = document.createElement("span");
+    text.textContent = item.label;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn btn--ghost btn--small";
+    btn.textContent = item.action;
+    btn.addEventListener("click", async () => {
+      try { await item.run(); } catch (e) { /* user dismissed the system dialog */ }
+      setTimeout(refreshNativeState, 800);
     });
+    li.appendChild(text);
+    li.appendChild(btn);
+    el.setupList.appendChild(li);
+  });
+  el.setupBox.hidden = false;
+}
+
+// ---------- Start / stop ----------
+async function startNativeTracking() {
+  let s;
+  try {
+    s = await TravelReminder.requestLocationPermission();
+  } catch (e) {
+    setStatus("Location permission is required to track your journey.");
+    return;
+  }
+  if (!s.health.location) {
+    setStatus("Location permission is required. Tap “Allow” in the checklist below.");
+    renderHealth(s.health);
+    return;
+  }
+  if (!s.health.locationServices) {
+    setStatus("Your phone's location (GPS) is switched off. Turn it on and try again.");
+    renderHealth(s.health);
+    return;
   }
 
-  // Force an immediate fresh fix (bypass cache) and re-check distance.
-  navigator.geolocation.getCurrentPosition(
-    (pos) => {
-      onPosition(pos);
-      // If the alarm already fired while we were away, make sure it is showing.
-      if (state.triggered) {
-        el.alarm.hidden = false;
-        startBeep();
-      }
-    },
-    onError,
-    { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 }
+  try { s = await TravelReminder.requestNotificationPermission(); } catch (e) {}
+  try { s = await TravelReminder.requestBackgroundLocationPermission(); } catch (e) {}
+
+  try {
+    s = await TravelReminder.start({
+      lat: state.destination.lat,
+      lng: state.destination.lng,
+      name: shortName(state.destination.name),
+      radiusKm: state.radiusKm,
+    });
+  } catch (e) {
+    setStatus("Could not start tracking: " + ((e && e.message) || "unknown error"));
+    return;
+  }
+
+  applyNativeState(s);
+  startNativeSync();
+  setStatus(
+    "Tracking is running in the background. Lock your phone or switch apps — " +
+    "the alarm will still ring when you get close."
   );
 }
 
@@ -595,21 +641,23 @@ async function startTracking(fromRestore) {
     setStatus("Set a destination first.");
     return;
   }
+
+  if (IS_NATIVE && TravelReminder) {
+    await startNativeTracking();
+    return;
+  }
+
   if (!("geolocation" in navigator)) {
     setStatus("Geolocation is not supported on this device/browser.");
     return;
   }
 
   // ask notification permission (needed for background alerts)
-  if (IS_NATIVE) {
-    await ensureNotifPermission();
-  } else {
-    if ("Notification" in window && Notification.permission === "default") {
-      try { await Notification.requestPermission(); } catch (e) {}
-    }
-    if ("Notification" in window && Notification.permission !== "granted") {
-      setStatus("Please allow notifications so the alarm can wake you when the app is minimized.");
-    }
+  if ("Notification" in window && Notification.permission === "default") {
+    try { await Notification.requestPermission(); } catch (e) {}
+  }
+  if ("Notification" in window && Notification.permission !== "granted") {
+    setStatus("Please allow notifications so the alarm can wake you when the app is minimized.");
   }
 
   // unlock audio on user gesture
@@ -619,16 +667,11 @@ async function startTracking(fromRestore) {
   } catch (e) {}
 
   if (!fromRestore) state.triggered = false;
-  state.tracking = true;
-  el.startBtn.hidden = true;
-  el.stopBtn.hidden = false;
-  el.pill.textContent = "Live tracking";
-  el.pill.className = "pill pill--live";
+  setTrackingUi(true);
   setStatus(
-    IS_NATIVE
-      ? "Tracking active. GPS keeps running in the background — you can lock your phone or switch apps. Keep the \"Travel Reminder is active\" notification; the alarm will fire when you're near your stop."
-      : "Tracking active. For reliable alerts, keep this app open with the screen on. " +
-        "If you minimize it, phone browsers pause GPS — reopen the app and it instantly re-checks your location and alarms if you've arrived."
+    "Tracking active. For reliable alerts, keep this page open with the screen on. " +
+    "If you minimize it, phone browsers pause GPS — reopen the page and it instantly " +
+    "re-checks your location and alarms if you've arrived."
   );
 
   saveTrip();
@@ -643,20 +686,21 @@ async function startTracking(fromRestore) {
   });
 }
 
-function stopTracking() {
-  if (IS_NATIVE && BackgroundGeolocation && state.bgWatcherId) {
-    BackgroundGeolocation.removeWatcher({ id: state.bgWatcherId }).catch(() => {});
-    state.bgWatcherId = null;
+async function stopTracking() {
+  if (IS_NATIVE && TravelReminder) {
+    el.alarm.hidden = true;
+    try {
+      applyNativeState(await TravelReminder.stop());
+    } catch (e) { /* already stopped */ }
+    setStatus("Tracking stopped.");
+    return;
   }
+
   if (state.watchId != null) navigator.geolocation.clearWatch(state.watchId);
   state.watchId = null;
   if (state.pollTimer) clearInterval(state.pollTimer);
   state.pollTimer = null;
-  state.tracking = false;
-  el.startBtn.hidden = false;
-  el.stopBtn.hidden = true;
-  el.pill.textContent = "Idle";
-  el.pill.className = "pill pill--idle";
+  setTrackingUi(false);
   setStatus("Tracking stopped.");
   clearTrip();
   releaseWakeLock();
@@ -664,7 +708,54 @@ function stopTracking() {
   postToSW({ type: "CLEAR_NOTIFICATIONS" });
 }
 
+// Re-establish everything after the app was backgrounded, frozen, or discarded.
+function resumeTracking() {
+  if (IS_NATIVE) {
+    // The service never stopped; just pull the latest numbers back into the UI.
+    refreshNativeState();
+    return;
+  }
+  if (!state.tracking) return;
+
+  // Revive a possibly-dead GPS watch + backup poll timer.
+  startGpsWatch();
+  requestWakeLock();
+
+  if (state.audioCtx && state.audioCtx.state === "suspended") {
+    state.audioCtx.resume().catch(() => {});
+  }
+
+  if (!state.triggered) {
+    postToSW({
+      type: "SHOW_TRACKING",
+      title: "Travel Reminder is active",
+      body: "Back online — checking your location…",
+    });
+  }
+
+  navigator.geolocation.getCurrentPosition(
+    (pos) => {
+      onPosition(pos);
+      if (state.triggered) {
+        el.alarm.hidden = false;
+        startBeep();
+      }
+    },
+    onError,
+    { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 }
+  );
+}
+
 async function restoreTripIfNeeded() {
+  if (IS_NATIVE) {
+    await refreshNativeState();
+    if (state.tracking) {
+      startNativeSync();
+      setStatus("Your journey is still being tracked in the background.");
+    }
+    return;
+  }
+
   const saved = loadTrip();
   if (!saved) return;
 
@@ -684,30 +775,19 @@ async function restoreTripIfNeeded() {
 }
 
 // ---------- Visibility / lifecycle ----------
-// Mobile browsers freeze/suspend the page (timers + GPS watch) when minimized and
-// may fully discard it. We save state whenever we go away, and fully rebuild
-// tracking whenever we come back, from any of the lifecycle entry points below.
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") {
     resumeTracking();
-  } else {
-    // Going into the background — persist so we can auto-resume on reopen.
-    if (state.tracking) saveTrip();
+  } else if (state.tracking) {
+    saveTrip();
   }
 });
 
-// Fired when navigating back to a page restored from the bfcache.
 window.addEventListener("pageshow", resumeTracking);
-
-// Window regained focus (e.g. switched back to the browser/app).
 window.addEventListener("focus", resumeTracking);
-
-// Persist state right before the page is hidden/unloaded.
 window.addEventListener("pagehide", () => {
   if (state.tracking) saveTrip();
 });
-
-// Page Lifecycle API: 'resume' fires when a frozen/discarded page is brought back.
 document.addEventListener("resume", resumeTracking);
 document.addEventListener("freeze", () => {
   if (state.tracking) saveTrip();
@@ -743,7 +823,12 @@ el.search.addEventListener("keydown", (e) => {
 el.radius.addEventListener("input", () => {
   state.radiusKm = parseFloat(el.radius.value);
   el.radiusValue.textContent = state.radiusKm.toFixed(1);
-  if (state.tracking) saveTrip();
+  if (!state.tracking) return;
+  if (IS_NATIVE && TravelReminder) {
+    TravelReminder.updateRadius({ radiusKm: state.radiusKm }).catch(() => {});
+  } else {
+    saveTrip();
+  }
 });
 
 map.on("click", (e) => {
@@ -756,6 +841,14 @@ el.startBtn.addEventListener("click", () => startTracking(false));
 el.stopBtn.addEventListener("click", stopTracking);
 el.dismissBtn.addEventListener("click", dismissAlarm);
 el.testBtn.addEventListener("click", () => {
+  if (IS_NATIVE && TravelReminder) {
+    // Fires the real alarm, so the user can lock the phone and confirm it rings.
+    TravelReminder.testAlarm().catch(() => {});
+    setStatus("Test alarm started — lock your phone to check it wakes you. Tap “Stop alarm” to end it.");
+    el.alarmText.textContent = "This is a test of the real alarm. Tap Stop alarm to end it.";
+    el.alarm.hidden = false;
+    return;
+  }
   el.alarmText.textContent = "This is a test alarm. Your real alarm will sound like this.";
   el.alarm.hidden = false;
   startBeep();
@@ -767,10 +860,15 @@ el.refreshLocBtn.addEventListener("click", detectStart);
 (async function boot() {
   if (IS_NATIVE && el.installHint) {
     el.installHint.innerHTML =
-      "<strong>Background GPS is on.</strong> Set a destination and tap " +
-      "<strong>Start journey</strong>. You can lock your phone or switch apps — " +
-      "tracking continues via the ongoing notification. For best reliability, allow " +
-      "location <strong>\"all the time\"</strong> and disable battery optimization for this app.";
+      "<strong>Background tracking is native.</strong> GPS, the distance check and the " +
+      "alarm all run in an Android foreground service, so you can lock the phone or " +
+      "switch apps and the alarm will still ring. Clear the checklist above once and " +
+      "you're set.";
+  }
+  if (IS_NATIVE && TravelReminder) {
+    TravelReminder.addListener("state", applyNativeState);
+    TravelReminder.addListener("arrival", applyNativeState);
+    startNativeSync();
   }
   await registerServiceWorker();
   detectStart();

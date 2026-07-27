@@ -24,6 +24,44 @@
 
         </activity>
 
+        <!-- Full-screen arrival alarm, shown over the lock screen like a clock alarm. -->
+        <activity
+            android:name=".AlarmActivity"
+            android:theme="@style/AlarmTheme"
+            android:launchMode="singleInstance"
+            android:excludeFromRecents="true"
+            android:taskAffinity=".AlarmActivity"
+            android:showWhenLocked="true"
+            android:turnScreenOn="true"
+            android:exported="false" />
+
+        <!-- Owns GPS tracking and the arrival check. Runs independently of the WebView. -->
+        <service
+            android:name=".ArrivalService"
+            android:enabled="true"
+            android:exported="false"
+            android:stopWithTask="false"
+            android:foregroundServiceType="location" />
+
+        <!-- Notification buttons and the periodic wake-up that keeps tracking alive. -->
+        <receiver
+            android:name=".ControlReceiver"
+            android:enabled="true"
+            android:exported="false" />
+
+        <!-- Resumes an unfinished journey after a reboot or an app update. -->
+        <receiver
+            android:name=".BootReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+            </intent-filter>
+        </receiver>
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"
@@ -38,16 +76,35 @@
     <!-- Permissions -->
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
-    <!-- Keep receiving GPS while the app is backgrounded / phone locked -->
+    <!-- GPS, including while the app is backgrounded / the phone is locked -->
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
 
-    <!-- Vibration for the arrival alarm -->
-    <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- The tracking service that keeps GPS alive with the screen off -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
 
-    <!-- Fire the repeating arrival alarm on time even in Doze / when locked.
+    <!-- Keep the CPU running between GPS fixes so Doze cannot pause the check -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+    <!-- The arrival alarm: sound, vibration, lock-screen alarm screen -->
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+    <uses-permission android:name="android.permission.DISABLE_KEYGUARD" />
+
+    <!-- Wake the device out of Doze on a fixed cadence to re-check progress.
          USE_EXACT_ALARM is auto-granted and appropriate for an alarm-style app
-         (we're sideloading, so Play Store policy limits don't apply). -->
+         (we sideload, so Play Store policy limits do not apply). -->
     <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+
+    <!-- Lets the user exempt the app from battery optimisation from inside the app -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
+    <!-- Resume an unfinished journey after a reboot -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 </manifest>

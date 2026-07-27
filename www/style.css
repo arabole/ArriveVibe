@@ -144,6 +144,32 @@ input[type="range"] {
   padding: 14px;
 }
 .start-box .dest-label { color: var(--primary); }
+
+.setup-box {
+  background: var(--panel);
+  border: 1px solid rgba(250, 204, 21, 0.35);
+  border-radius: var(--radius);
+  padding: 14px;
+}
+.setup-box .dest-label { color: #facc15; }
+.setup-list {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.setup-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13px;
+  line-height: 1.35;
+}
+.setup-list .btn { margin-top: 0; }
+.setup-list .setup-ok { color: var(--primary); font-weight: 600; }
 .btn--small { padding: 8px 12px; font-size: 13px; flex: 0 0 auto; margin-top: 10px; }
 .dest-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--accent); }
 .dest-name { font-size: 15px; font-weight: 600; margin-top: 4px; }
