@@ -64,10 +64,41 @@ const el = {
 // check and the alarm — runs in a native foreground service. Android freezes this
 // WebView as soon as the screen turns off, so nothing below may be on the critical
 // path: this code only sets the trip up and displays progress while it is visible.
-const IS_NATIVE = !!(window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform());
-let TravelReminder = null;
-if (IS_NATIVE && window.Capacitor && typeof window.Capacitor.registerPlugin === "function") {
-  try { TravelReminder = window.Capacitor.registerPlugin("TravelReminder"); } catch (e) {}
+function isNativeApp() {
+  try {
+    const cap = window.Capacitor;
+    if (!cap) return false;
+    if (typeof cap.isNativePlatform === "function") return !!cap.isNativePlatform();
+    if (typeof cap.isNative === "boolean") return cap.isNative;
+    return cap.getPlatform && cap.getPlatform() === "android";
+  } catch (e) {
+    return false;
+  }
+}
+
+const IS_NATIVE = isNativeApp();
+
+function bindTravelReminder() {
+  const cap = window.Capacitor;
+  if (!cap) return null;
+  try {
+    if (cap.Plugins && cap.Plugins.TravelReminder) return cap.Plugins.TravelReminder;
+    if (typeof cap.registerPlugin === "function") {
+      return cap.registerPlugin("TravelReminder");
+    }
+  } catch (e) {
+    console.warn("TravelReminder plugin bind failed", e);
+  }
+  return null;
+}
+
+let TravelReminder = bindTravelReminder();
+
+/** Re-bind if Capacitor finished injecting after the first script pass. */
+function ensureTravelReminder() {
+  if (TravelReminder) return TravelReminder;
+  TravelReminder = bindTravelReminder();
+  return TravelReminder;
 }
 
 // ---------- Map ----------
@@ -122,7 +153,7 @@ function setStatus(msg) {
 }
 
 function saveTrip() {
-  if (IS_NATIVE) return; // the native service owns the trip
+  if (IS_NATIVE && ensureTravelReminder()) return; // the native service owns the trip
   try {
     if (!state.tracking || !state.destination) {
       localStorage.removeItem(STORAGE_KEY);
@@ -162,7 +193,7 @@ function clearTrip() {
 }
 
 async function postToSW(message) {
-  if (IS_NATIVE) return;
+  if (IS_NATIVE && ensureTravelReminder()) return;
   try {
     const reg = state.swReg || (await navigator.serviceWorker?.ready);
     if (reg?.active) reg.active.postMessage(message);
@@ -228,16 +259,17 @@ async function setStart(lat, lng) {
 }
 
 async function detectStart() {
-  if (IS_NATIVE && TravelReminder) {
+  const plugin = ensureTravelReminder();
+  if (IS_NATIVE && plugin) {
     el.startName.textContent = "Detecting your location…";
     try {
-      const granted = await TravelReminder.requestLocationPermission();
+      const granted = await plugin.requestLocationPermission();
       if (!granted.health.location) {
         el.startName.textContent = "Location access is off — tap to allow";
         setStatus("Travel Reminder needs location access to track your journey.");
         return;
       }
-      const loc = await TravelReminder.getCurrentPosition();
+      const loc = await plugin.getCurrentPosition();
       setStart(loc.lat, loc.lng);
       setStatus("");
     } catch (err) {
@@ -374,8 +406,9 @@ function triggerAlarm(distanceKm) {
 function dismissAlarm() {
   el.alarm.hidden = true;
   stopBeep();
-  if (IS_NATIVE && TravelReminder) {
-    TravelReminder.stopAlarm().then(applyNativeState).catch(() => {});
+  const plugin = ensureTravelReminder();
+  if (IS_NATIVE && plugin) {
+    plugin.stopAlarm().then(applyNativeState).catch(() => {});
     return;
   }
   postToSW({ type: "CLEAR_NOTIFICATIONS" });
@@ -383,7 +416,7 @@ function dismissAlarm() {
 
 // ---------- Wake Lock (browser fallback only) ----------
 async function requestWakeLock() {
-  if (IS_NATIVE) return; // the service holds a real CPU wake lock instead
+  if (IS_NATIVE && ensureTravelReminder()) return; // the service holds a real CPU wake lock instead
   if (!("wakeLock" in navigator)) return;
   try {
     state.wakeLock = await navigator.wakeLock.request("screen");
@@ -414,21 +447,33 @@ function updateUserMarker(lat, lng) {
   }
 }
 
+/** Paint distance / accuracy / time from a known lat/lng (start or live fix). */
+function paintStats(lat, lng, accuracy, speed) {
+  updateUserMarker(lat, lng);
+  if (typeof accuracy === "number" && accuracy >= 0) {
+    el.accuracy.textContent = Math.round(accuracy) + " m";
+  }
+  el.updated.textContent = new Date().toLocaleTimeString();
+  if (!state.destination) return null;
+  const d = haversineKm(lat, lng, state.destination.lat, state.destination.lng);
+  el.distance.textContent = fmtDistance(d);
+  if (el.eta) el.eta.textContent = fmtEta(speed >= 0.8 ? (d * 1000) / speed : -1);
+  return d;
+}
+
+/** Instant stats from the already-detected starting point so cards aren't blank. */
+function paintInitialStats() {
+  if (!state.destination || !state.start) return;
+  paintStats(state.start.lat, state.start.lng, null, -1);
+}
+
 function onPosition(pos) {
   const { latitude, longitude, accuracy } = pos.coords;
-  updateUserMarker(latitude, longitude);
-
-  el.accuracy.textContent = accuracy ? Math.round(accuracy) + " m" : "—";
-  el.updated.textContent = new Date().toLocaleTimeString();
-
-  if (!state.destination) return;
-  const d = haversineKm(latitude, longitude, state.destination.lat, state.destination.lng);
-  el.distance.textContent = fmtDistance(d);
   const speed = pos.coords && typeof pos.coords.speed === "number" ? pos.coords.speed : -1;
-  if (el.eta) el.eta.textContent = fmtEta(speed >= 0.8 ? (d * 1000) / speed : -1);
+  const d = paintStats(latitude, longitude, accuracy, speed);
 
   // Keep the persistent "tracking" notification refreshed with distance
-  if (state.tracking && !state.triggered) {
+  if (state.tracking && !state.triggered && d != null) {
     postToSW({
       type: "SHOW_TRACKING",
       title: "Travel Reminder is active",
@@ -436,7 +481,7 @@ function onPosition(pos) {
     });
   }
 
-  if (!state.triggered && d <= state.radiusKm) {
+  if (d != null && !state.triggered && d <= state.radiusKm) {
     triggerAlarm(d);
   }
 }
@@ -451,7 +496,8 @@ function onError(err) {
 }
 
 function pollOnce() {
-  if (!state.tracking || IS_NATIVE) return;
+  // Prefer the native service when the plugin is bound; otherwise keep the UI alive.
+  if (!state.tracking || (IS_NATIVE && ensureTravelReminder())) return;
   navigator.geolocation.getCurrentPosition(onPosition, onError, {
     enableHighAccuracy: true,
     maximumAge: 10000,
@@ -460,7 +506,10 @@ function pollOnce() {
 }
 
 function startGpsWatch() {
-  if (IS_NATIVE) return; // the native service is the only GPS source in the app
+  // Only skip browser GPS when the native plugin is actually driving the trip.
+  // Previously IS_NATIVE alone returned here even when TravelReminder failed to
+  // bind, which left Live tracking on with every stat stuck on "—".
+  if (IS_NATIVE && ensureTravelReminder()) return;
   if (state.watchId != null) {
     navigator.geolocation.clearWatch(state.watchId);
     state.watchId = null;
@@ -512,7 +561,9 @@ function applyNativeState(s) {
   if (typeof s.distanceKm === "number") {
     el.distance.textContent = fmtDistance(s.distanceKm);
   } else if (s.active) {
-    el.distance.textContent = "Getting GPS…";
+    // Prefer an instant estimate from the starting point over a blank card.
+    if (state.start && state.destination) paintInitialStats();
+    else el.distance.textContent = "Getting GPS…";
   }
   if (el.eta) {
     el.eta.textContent = s.active
@@ -536,14 +587,17 @@ function applyNativeState(s) {
 }
 
 async function refreshNativeState() {
-  if (!IS_NATIVE || !TravelReminder) return;
+  const plugin = ensureTravelReminder();
+  if (!IS_NATIVE || !plugin) return;
   try {
-    applyNativeState(await TravelReminder.getState());
-  } catch (e) { /* plugin not ready yet */ }
+    applyNativeState(await plugin.getState());
+  } catch (e) {
+    console.warn("getState failed", e);
+  }
 }
 
 function startNativeSync() {
-  if (!IS_NATIVE) return;
+  if (!IS_NATIVE || !ensureTravelReminder()) return;
   if (state.nativeSyncTimer) clearInterval(state.nativeSyncTimer);
   // Events cover the normal case; this poll catches anything missed while the
   // WebView was frozen in the background.
@@ -558,38 +612,38 @@ const HEALTH_ITEMS = [
     key: "locationServices",
     label: "Phone location (GPS) is switched off",
     action: "Turn on",
-    run: () => TravelReminder.openLocationSettings(),
+    run: () => ensureTravelReminder().openLocationSettings(),
   },
   {
     key: "location",
     label: "Location access is not granted",
     action: "Allow",
-    run: () => TravelReminder.requestLocationPermission(),
+    run: () => ensureTravelReminder().requestLocationPermission(),
   },
   {
     key: "backgroundLocation",
     label: "Location is not set to “Allow all the time”",
     action: "Fix",
-    run: () => TravelReminder.requestBackgroundLocationPermission()
-      .catch(() => TravelReminder.openAppSettings()),
+    run: () => ensureTravelReminder().requestBackgroundLocationPermission()
+      .catch(() => ensureTravelReminder().openAppSettings()),
   },
   {
     key: "notifications",
     label: "Notifications are blocked — you won’t see the alarm",
     action: "Allow",
-    run: () => TravelReminder.requestNotificationPermission(),
+    run: () => ensureTravelReminder().requestNotificationPermission(),
   },
   {
     key: "batteryUnrestricted",
     label: "Battery optimisation can kill tracking while locked",
     action: "Fix",
-    run: () => TravelReminder.requestIgnoreBatteryOptimizations(),
+    run: () => ensureTravelReminder().requestIgnoreBatteryOptimizations(),
   },
   {
     key: "fullScreenAlarm",
     label: "Full-screen alarm on the lock screen is not allowed",
     action: "Allow",
-    run: () => TravelReminder.openFullScreenIntentSettings(),
+    run: () => ensureTravelReminder().openFullScreenIntentSettings(),
   },
 ];
 
@@ -630,28 +684,31 @@ function renderHealth(health) {
 
 // ---------- Start / stop ----------
 async function startNativeTracking() {
+  const plugin = ensureTravelReminder();
+  if (!plugin) return false;
+
   let s;
   try {
-    s = await TravelReminder.requestLocationPermission();
+    s = await plugin.requestLocationPermission();
   } catch (e) {
     setStatus("Location permission is required to track your journey.");
-    return;
+    return false;
   }
   if (!s || !s.health || !s.health.location) {
     setStatus("Location permission is required. Tap “Allow” in the checklist below.");
     if (s && s.health) renderHealth(s.health);
-    return;
+    return false;
   }
   if (!s.health.locationServices) {
     setStatus("Your phone's location (GPS) is switched off. Turn it on and try again.");
     renderHealth(s.health);
-    return;
+    return false;
   }
 
   // Start tracking FIRST. Waiting on notification / "Allow all the time" dialogs
   // previously hung Start journey on many phones, so distance never updated.
   try {
-    s = await TravelReminder.start({
+    s = await plugin.start({
       lat: state.destination.lat,
       lng: state.destination.lng,
       name: shortName(state.destination.name),
@@ -659,9 +716,10 @@ async function startNativeTracking() {
     });
   } catch (e) {
     setStatus("Could not start tracking: " + ((e && e.message) || "unknown error"));
-    return;
+    return false;
   }
 
+  paintInitialStats();
   applyNativeState(s);
   setTrackingUi(true);
   startNativeSync();
@@ -672,8 +730,9 @@ async function startNativeTracking() {
   );
 
   // Best-effort extras; never block the journey on these.
-  TravelReminder.requestNotificationPermission().then(applyNativeState).catch(() => {});
-  TravelReminder.requestBackgroundLocationPermission().then(applyNativeState).catch(() => {});
+  plugin.requestNotificationPermission().then(applyNativeState).catch(() => {});
+  plugin.requestBackgroundLocationPermission().then(applyNativeState).catch(() => {});
+  return true;
 }
 
 async function startTracking(fromRestore) {
@@ -682,9 +741,10 @@ async function startTracking(fromRestore) {
     return;
   }
 
-  if (IS_NATIVE && TravelReminder) {
-    await startNativeTracking();
-    return;
+  if (IS_NATIVE && ensureTravelReminder()) {
+    const ok = await startNativeTracking();
+    if (ok) return;
+    // Fall through to on-screen GPS so the stats cards still update.
   }
 
   if (!("geolocation" in navigator)) {
@@ -708,11 +768,20 @@ async function startTracking(fromRestore) {
 
   if (!fromRestore) state.triggered = false;
   setTrackingUi(true);
-  setStatus(
-    "Tracking active. For reliable alerts, keep this page open with the screen on. " +
-    "If you minimize it, phone browsers pause GPS — reopen the page and it instantly " +
-    "re-checks your location and alarms if you've arrived."
-  );
+  paintInitialStats();
+
+  if (IS_NATIVE && !ensureTravelReminder()) {
+    setStatus(
+      "Native tracking plugin did not load — distance still updates on screen, " +
+      "but background alarms need a reinstall. Keep this page open for now."
+    );
+  } else {
+    setStatus(
+      "Tracking active. For reliable alerts, keep this page open with the screen on. " +
+      "If you minimize it, phone browsers pause GPS — reopen the page and it instantly " +
+      "re-checks your location and alarms if you've arrived."
+    );
+  }
 
   saveTrip();
   await requestWakeLock();
@@ -727,10 +796,11 @@ async function startTracking(fromRestore) {
 }
 
 async function stopTracking() {
-  if (IS_NATIVE && TravelReminder) {
+  const plugin = ensureTravelReminder();
+  if (IS_NATIVE && plugin) {
     el.alarm.hidden = true;
     try {
-      applyNativeState(await TravelReminder.stop());
+      applyNativeState(await plugin.stop());
     } catch (e) { /* already stopped */ }
     setStatus("Tracking stopped.");
     return;
@@ -750,7 +820,7 @@ async function stopTracking() {
 
 // Re-establish everything after the app was backgrounded, frozen, or discarded.
 function resumeTracking() {
-  if (IS_NATIVE) {
+  if (IS_NATIVE && ensureTravelReminder()) {
     // The service never stopped; just pull the latest numbers back into the UI.
     refreshNativeState();
     return;
@@ -787,7 +857,7 @@ function resumeTracking() {
 }
 
 async function restoreTripIfNeeded() {
-  if (IS_NATIVE) {
+  if (IS_NATIVE && ensureTravelReminder()) {
     await refreshNativeState();
     if (state.tracking) {
       startNativeSync();
@@ -864,8 +934,9 @@ el.radius.addEventListener("input", () => {
   state.radiusKm = parseFloat(el.radius.value);
   el.radiusValue.textContent = state.radiusKm.toFixed(1);
   if (!state.tracking) return;
-  if (IS_NATIVE && TravelReminder) {
-    TravelReminder.updateRadius({ radiusKm: state.radiusKm }).catch(() => {});
+  const plugin = ensureTravelReminder();
+  if (IS_NATIVE && plugin) {
+    plugin.updateRadius({ radiusKm: state.radiusKm }).catch(() => {});
   } else {
     saveTrip();
   }
@@ -883,9 +954,10 @@ el.startBtn.addEventListener("click", () => startTracking(false));
 el.stopBtn.addEventListener("click", stopTracking);
 el.dismissBtn.addEventListener("click", dismissAlarm);
 el.testBtn.addEventListener("click", () => {
-  if (IS_NATIVE && TravelReminder) {
+  const plugin = ensureTravelReminder();
+  if (IS_NATIVE && plugin) {
     // Fires the real alarm, so the user can lock the phone and confirm it rings.
-    TravelReminder.testAlarm().catch(() => {});
+    plugin.testAlarm().catch(() => {});
     setStatus("Test alarm started — lock your phone to check it wakes you. Tap “Stop alarm” to end it.");
     el.alarmText.textContent = "This is a test of the real alarm. Tap Stop alarm to end it.";
     el.alarm.hidden = false;
@@ -907,11 +979,23 @@ el.refreshLocBtn.addEventListener("click", detectStart);
       "switch apps and the alarm will still ring. Clear the checklist above once and " +
       "you're set.";
   }
-  if (IS_NATIVE && TravelReminder) {
-    TravelReminder.addListener("state", applyNativeState);
-    TravelReminder.addListener("arrival", applyNativeState);
-    startNativeSync();
+
+  // Capacitor sometimes finishes injecting after the first script pass — retry briefly.
+  let plugin = ensureTravelReminder();
+  if (IS_NATIVE && !plugin) {
+    for (let i = 0; i < 10 && !plugin; i++) {
+      await new Promise((r) => setTimeout(r, 100));
+      plugin = ensureTravelReminder();
+    }
   }
+  if (IS_NATIVE && plugin) {
+    plugin.addListener("state", applyNativeState);
+    plugin.addListener("arrival", applyNativeState);
+    startNativeSync();
+  } else if (IS_NATIVE) {
+    console.warn("TravelReminder native plugin unavailable after boot retries");
+  }
+
   await registerServiceWorker();
   detectStart();
   // Small delay so map/start UI settle before restoring

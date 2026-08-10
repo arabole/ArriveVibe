@@ -116,8 +116,37 @@ public class TravelReminderPlugin extends Plugin implements UpdateBus.Listener {
         String name = call.getString("name", "your destination");
 
         Trip.start(getContext(), lat, lng, name, radiusMeters);
+        // Seed a cached fix before resolve() so the UI gets Distance / Last update
+        // immediately instead of sitting on "—" until the service's first callback.
+        seedLastKnownFix();
         ArrivalService.start(getContext());
         call.resolve(stateObject());
+    }
+
+    /** Best-effort cached location so hasFix() is true as soon as tracking starts. */
+    private void seedLastKnownFix() {
+        if (!hasLocationAccess()) return;
+        LocationManager lm =
+                (LocationManager) getContext().getSystemService(Context.LOCATION_SERVICE);
+        if (lm == null) return;
+        Location best = lastKnown(lm);
+        if (best == null) return;
+        float accuracy = best.hasAccuracy() ? best.getAccuracy() : -1f;
+        float speed = best.hasSpeed() ? best.getSpeed() : -1f;
+        float[] result = new float[1];
+        Location.distanceBetween(
+                best.getLatitude(), best.getLongitude(),
+                Trip.getLat(getContext()), Trip.getLng(getContext()),
+                result
+        );
+        Trip.setLastFix(
+                getContext(),
+                best.getLatitude(),
+                best.getLongitude(),
+                accuracy,
+                result[0],
+                speed
+        );
     }
 
     @PluginMethod
