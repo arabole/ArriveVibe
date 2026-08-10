@@ -33,6 +33,7 @@ public final class Trip {
                 .remove("lastLng")
                 .remove("accuracy")
                 .remove("distance")
+                .remove("speed")
                 .remove("updatedAt")
                 .apply();
     }
@@ -74,12 +75,13 @@ public final class Trip {
         prefs(ctx).edit().putFloat("radius", radiusMeters).apply();
     }
 
-    public static void setLastFix(Context ctx, double lat, double lng, float accuracy, float distance) {
+    public static void setLastFix(Context ctx, double lat, double lng, float accuracy, float distance, float speedMps) {
         prefs(ctx).edit()
                 .putLong("lastLat", Double.doubleToRawLongBits(lat))
                 .putLong("lastLng", Double.doubleToRawLongBits(lng))
                 .putFloat("accuracy", accuracy)
                 .putFloat("distance", distance)
+                .putFloat("speed", speedMps)
                 .putLong("updatedAt", System.currentTimeMillis())
                 .apply();
     }
@@ -103,6 +105,11 @@ public final class Trip {
     /** Distance to the destination in metres, or -1 before the first fix. */
     public static float getDistance(Context ctx) {
         return prefs(ctx).getFloat("distance", -1f);
+    }
+
+    /** Ground speed in metres/second, or -1 if unknown. */
+    public static float getSpeed(Context ctx) {
+        return prefs(ctx).getFloat("speed", -1f);
     }
 
     public static long getUpdatedAt(Context ctx) {

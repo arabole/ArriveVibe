@@ -3,6 +3,7 @@ package com.tushar.travelreminder;
 import android.Manifest;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.location.Location;
 import android.location.LocationListener;
 import android.location.LocationManager;
@@ -15,9 +16,9 @@ import android.os.PowerManager;
 import android.provider.Settings;
 
 import androidx.core.app.NotificationManagerCompat;
+import androidx.core.content.ContextCompat;
 
 import com.getcapacitor.JSObject;
-import com.getcapacitor.PermissionState;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
@@ -84,10 +85,14 @@ public class TravelReminderPlugin extends Plugin implements UpdateBus.Listener {
         // UI re-reads the state on resume anyway.
         if ("location".equals(event) && !visible) return;
 
-        JSObject payload = stateObject();
-        payload.put("event", event);
-        notifyListeners(event, payload);
-        notifyListeners("state", payload);
+        try {
+            JSObject payload = stateObject();
+            payload.put("event", event);
+            notifyListeners(event, payload);
+            notifyListeners("state", payload);
+        } catch (Throwable ignored) {
+            // Never let UI delivery break tracking.
+        }
     }
 
     // ---------- Journey control ----------
@@ -100,7 +105,10 @@ public class TravelReminderPlugin extends Plugin implements UpdateBus.Listener {
             call.reject("A destination latitude and longitude are required.");
             return;
         }
-        if (getPermissionState("location") != PermissionState.GRANTED) {
+        // Capacitor's location alias requires BOTH fine and coarse. Android 12+ can
+        // grant only approximate (coarse), which made start() reject even though
+        // GPS/network updates would work. Check the OS permissions directly.
+        if (!hasLocationAccess()) {
             call.reject("Location permission has not been granted.", "NOT_AUTHORIZED");
             return;
         }
@@ -168,10 +176,14 @@ public class TravelReminderPlugin extends Plugin implements UpdateBus.Listener {
         }
 
         if (Trip.hasFix(ctx)) {
+            float distanceM = Trip.getDistance(ctx);
+            float speedMps = Trip.getSpeed(ctx);
             state.put("lat", Trip.getLastLat(ctx));
             state.put("lng", Trip.getLastLng(ctx));
             state.put("accuracy", Trip.getAccuracy(ctx));
-            state.put("distanceKm", Trip.getDistance(ctx) / 1000d);
+            state.put("distanceKm", distanceM / 1000d);
+            state.put("speedMps", speedMps);
+            state.put("etaSeconds", etaSeconds(distanceM, speedMps));
             state.put("updatedAt", Trip.getUpdatedAt(ctx));
         }
 
@@ -179,12 +191,28 @@ public class TravelReminderPlugin extends Plugin implements UpdateBus.Listener {
         return state;
     }
 
+    /** ETA in seconds, or -1 when speed is too low / unknown to estimate. */
+    private static double etaSeconds(float distanceM, float speedMps) {
+        if (distanceM < 0) return -1d;
+        if (distanceM <= 0) return 0d;
+        // Ignore crawling / stationary readings — they make ETA explode.
+        if (speedMps < 0.8f) return -1d;
+        return distanceM / speedMps;
+    }
+
     // ---------- Readiness checks ----------
 
-    private JSObject healthObject() {
+    private boolean hasLocationAccess() {
         Context ctx = getContext();
+        return ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_FINE_LOCATION)
+                == PackageManager.PERMISSION_GRANTED
+                || ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_COARSE_LOCATION)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private JSObject healthObject() {
         JSObject health = new JSObject();
-        health.put("location", getPermissionState("location") == PermissionState.GRANTED);
+        health.put("location", hasLocationAccess());
         health.put("backgroundLocation", hasBackgroundLocation());
         health.put("notifications", notificationsEnabled());
         health.put("locationServices", locationServicesEnabled());
@@ -196,7 +224,9 @@ public class TravelReminderPlugin extends Plugin implements UpdateBus.Listener {
 
     private boolean hasBackgroundLocation() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return true;
-        return getPermissionState("backgroundLocation") == PermissionState.GRANTED;
+        return ContextCompat.checkSelfPermission(
+                getContext(), Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+                == PackageManager.PERMISSION_GRANTED;
     }
 
     private boolean notificationsEnabled() {
@@ -245,7 +275,7 @@ public class TravelReminderPlugin extends Plugin implements UpdateBus.Listener {
 
     @PluginMethod
     public void requestLocationPermission(PluginCall call) {
-        if (getPermissionState("location") == PermissionState.GRANTED) {
+        if (hasLocationAccess()) {
             call.resolve(stateObject());
             return;
         }
@@ -260,7 +290,7 @@ public class TravelReminderPlugin extends Plugin implements UpdateBus.Listener {
             call.resolve(stateObject());
             return;
         }
-        if (getPermissionState("location") != PermissionState.GRANTED) {
+        if (!hasLocationAccess()) {
             call.reject("Grant location access first.", "NEEDS_FOREGROUND_LOCATION");
             return;
         }
@@ -337,7 +367,7 @@ public class TravelReminderPlugin extends Plugin implements UpdateBus.Listener {
 
     @PluginMethod
     public void getCurrentPosition(final PluginCall call) {
-        if (getPermissionState("location") != PermissionState.GRANTED) {
+        if (!hasLocationAccess()) {
             call.reject("Location permission has not been granted.", "NOT_AUTHORIZED");
             return;
         }
@@ -353,13 +383,7 @@ public class TravelReminderPlugin extends Plugin implements UpdateBus.Listener {
         final LocationListener listener = new LocationListener() {
             @Override
             public void onLocationChanged(Location location) {
-                if (done[0]) return;
-                done[0] = true;
-                try {
-                    lm.removeUpdates(this);
-                } catch (Throwable ignored) {
-                }
-                call.resolve(locationObject(location));
+                finishPosition(call, lm, this, done, location, null);
             }
 
             @Override
@@ -385,29 +409,40 @@ public class TravelReminderPlugin extends Plugin implements UpdateBus.Listener {
         }
 
         handler.postDelayed(() -> {
-            if (done[0]) return;
-            done[0] = true;
-            try {
-                lm.removeUpdates(listener);
-            } catch (Throwable ignored) {
-            }
             Location fallback = lastKnown(lm);
             if (fallback != null) {
-                call.resolve(locationObject(fallback));
+                finishPosition(call, lm, listener, done, fallback, null);
             } else {
-                call.reject("Could not get a location fix. Make sure GPS is on and you have a view of the sky.", "TIMEOUT");
+                finishPosition(call, lm, listener, done, null,
+                        "Could not get a location fix. Make sure GPS is on and you have a view of the sky.");
             }
         }, ONE_SHOT_TIMEOUT_MS);
 
         // A recent cached fix is good enough to draw the map straight away.
         Location cached = lastKnown(lm);
-        if (cached != null && System.currentTimeMillis() - cached.getTime() < 60_000L && !done[0]) {
-            done[0] = true;
-            try {
-                lm.removeUpdates(listener);
-            } catch (Throwable ignored) {
-            }
-            call.resolve(locationObject(cached));
+        if (cached != null && System.currentTimeMillis() - cached.getTime() < 120_000L) {
+            finishPosition(call, lm, listener, done, cached, null);
+        }
+    }
+
+    private void finishPosition(
+            PluginCall call,
+            LocationManager lm,
+            LocationListener listener,
+            boolean[] done,
+            Location location,
+            String error
+    ) {
+        if (done[0]) return;
+        done[0] = true;
+        try {
+            lm.removeUpdates(listener);
+        } catch (Throwable ignored) {
+        }
+        if (location != null) {
+            call.resolve(locationObject(location));
+        } else {
+            call.reject(error == null ? "Location unavailable." : error, "TIMEOUT");
         }
     }
 

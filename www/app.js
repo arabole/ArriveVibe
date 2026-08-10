@@ -46,6 +46,7 @@ const el = {
   stopBtn: document.getElementById("stopBtn"),
   testBtn: document.getElementById("testBtn"),
   distance: document.getElementById("distanceValue"),
+  eta: document.getElementById("etaValue"),
   accuracy: document.getElementById("accuracyValue"),
   updated: document.getElementById("updatedValue"),
   status: document.getElementById("statusMsg"),
@@ -70,15 +71,22 @@ if (IS_NATIVE && window.Capacitor && typeof window.Capacitor.registerPlugin === 
 }
 
 // ---------- Map ----------
-const map = L.map("map", { zoomControl: true }).setView([20.5937, 78.9629], 5); // India default
-L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
-  maxZoom: 19,
-  attribution: '&copy; OpenStreetMap contributors',
-}).addTo(map);
-
+// Leaflet is bundled under www/vendor so the UI still loads offline / without CDN.
+let map = null;
 let destMarker = null;
 let startMarker = null;
 let routeLine = null;
+try {
+  if (typeof L !== "undefined") {
+    map = L.map("map", { zoomControl: true }).setView([20.5937, 78.9629], 5); // India default
+    L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+      maxZoom: 19,
+      attribution: '&copy; OpenStreetMap contributors',
+    }).addTo(map);
+  }
+} catch (e) {
+  console.warn("Map failed to initialise", e);
+}
 
 // ---------- Helpers ----------
 function haversineKm(lat1, lon1, lat2, lon2) {
@@ -93,9 +101,20 @@ function haversineKm(lat1, lon1, lat2, lon2) {
 }
 
 function fmtDistance(km) {
-  if (km == null) return "—";
+  if (km == null || Number.isNaN(km) || km < 0) return "—";
   if (km < 1) return Math.round(km * 1000) + " m";
   return km.toFixed(2) + " km";
+}
+
+function fmtEta(seconds) {
+  if (seconds == null || seconds < 0 || !Number.isFinite(seconds)) return "—";
+  const total = Math.round(seconds);
+  if (total < 60) return "< 1 min";
+  const mins = Math.round(total / 60);
+  if (mins < 60) return mins + " min";
+  const h = Math.floor(mins / 60);
+  const m = mins % 60;
+  return m ? `${h} h ${m} min` : `${h} h`;
 }
 
 function setStatus(msg) {
@@ -157,15 +176,18 @@ function setDestination(lat, lng, name) {
   el.destCoords.textContent = `${lat.toFixed(5)}, ${lng.toFixed(5)}`;
   el.startBtn.disabled = false;
 
-  if (destMarker) destMarker.remove();
-  destMarker = L.marker([lat, lng], { title: state.destination.name }).addTo(map);
-  destMarker.bindPopup(state.destination.name).openPopup();
+  if (map && typeof L !== "undefined") {
+    if (destMarker) destMarker.remove();
+    destMarker = L.marker([lat, lng], { title: state.destination.name }).addTo(map);
+    destMarker.bindPopup(state.destination.name).openPopup();
+  }
 
   drawRoute();
 }
 
 // Draw a line between starting point and destination, and fit both in view.
 function drawRoute() {
+  if (!map || typeof L === "undefined") return;
   if (routeLine) { routeLine.remove(); routeLine = null; }
   if (state.start && state.destination) {
     const a = [state.start.lat, state.start.lng];
@@ -183,12 +205,13 @@ async function setStart(lat, lng) {
   el.startCoords.textContent = `${lat.toFixed(5)}, ${lng.toFixed(5)}`;
   el.startName.textContent = "Your current location";
 
-  if (startMarker) startMarker.remove();
-  startMarker = L.circleMarker([lat, lng], {
-    radius: 8, color: "#22c55e", fillColor: "#22c55e", fillOpacity: 0.9,
-  }).addTo(map).bindPopup("You are here");
-
-  if (!state.destination) map.setView([lat, lng], 13);
+  if (map && typeof L !== "undefined") {
+    if (startMarker) startMarker.remove();
+    startMarker = L.circleMarker([lat, lng], {
+      radius: 8, color: "#22c55e", fillColor: "#22c55e", fillOpacity: 0.9,
+    }).addTo(map).bindPopup("You are here");
+    if (!state.destination) map.setView([lat, lng], 13);
+  }
   drawRoute();
 
   // best-effort: turn coords into a readable place name
@@ -381,6 +404,7 @@ async function releaseWakeLock() {
 
 // ---------- Tracking ----------
 function updateUserMarker(lat, lng) {
+  if (!map || typeof L === "undefined") return;
   if (!state.userMarker) {
     state.userMarker = L.circleMarker([lat, lng], {
       radius: 8, color: "#38bdf8", fillColor: "#38bdf8", fillOpacity: 0.9,
@@ -400,6 +424,8 @@ function onPosition(pos) {
   if (!state.destination) return;
   const d = haversineKm(latitude, longitude, state.destination.lat, state.destination.lng);
   el.distance.textContent = fmtDistance(d);
+  const speed = pos.coords && typeof pos.coords.speed === "number" ? pos.coords.speed : -1;
+  if (el.eta) el.eta.textContent = fmtEta(speed >= 0.8 ? (d * 1000) / speed : -1);
 
   // Keep the persistent "tracking" notification refreshed with distance
   if (state.tracking && !state.triggered) {
@@ -483,7 +509,16 @@ function applyNativeState(s) {
   setTrackingUi(!!s.active);
 
   if (typeof s.lat === "number" && typeof s.lng === "number") updateUserMarker(s.lat, s.lng);
-  if (typeof s.distanceKm === "number") el.distance.textContent = fmtDistance(s.distanceKm);
+  if (typeof s.distanceKm === "number") {
+    el.distance.textContent = fmtDistance(s.distanceKm);
+  } else if (s.active) {
+    el.distance.textContent = "Getting GPS…";
+  }
+  if (el.eta) {
+    el.eta.textContent = s.active
+      ? fmtEta(typeof s.etaSeconds === "number" ? s.etaSeconds : -1)
+      : "—";
+  }
   if (typeof s.accuracy === "number" && s.accuracy >= 0) {
     el.accuracy.textContent = Math.round(s.accuracy) + " m";
   }
@@ -497,7 +532,7 @@ function applyNativeState(s) {
     el.alarm.hidden = true;
   }
 
-  renderHealth(s.health);
+  if (s.health) renderHealth(s.health);
 }
 
 async function refreshNativeState() {
@@ -514,7 +549,7 @@ function startNativeSync() {
   // WebView was frozen in the background.
   state.nativeSyncTimer = setInterval(() => {
     if (document.visibilityState === "visible") refreshNativeState();
-  }, 3000);
+  }, 1000);
 }
 
 // ---------- Background reliability checklist ----------
@@ -602,9 +637,9 @@ async function startNativeTracking() {
     setStatus("Location permission is required to track your journey.");
     return;
   }
-  if (!s.health.location) {
+  if (!s || !s.health || !s.health.location) {
     setStatus("Location permission is required. Tap “Allow” in the checklist below.");
-    renderHealth(s.health);
+    if (s && s.health) renderHealth(s.health);
     return;
   }
   if (!s.health.locationServices) {
@@ -613,9 +648,8 @@ async function startNativeTracking() {
     return;
   }
 
-  try { s = await TravelReminder.requestNotificationPermission(); } catch (e) {}
-  try { s = await TravelReminder.requestBackgroundLocationPermission(); } catch (e) {}
-
+  // Start tracking FIRST. Waiting on notification / "Allow all the time" dialogs
+  // previously hung Start journey on many phones, so distance never updated.
   try {
     s = await TravelReminder.start({
       lat: state.destination.lat,
@@ -629,11 +663,17 @@ async function startNativeTracking() {
   }
 
   applyNativeState(s);
+  setTrackingUi(true);
   startNativeSync();
+  refreshNativeState();
   setStatus(
-    "Tracking is running in the background. Lock your phone or switch apps — " +
-    "the alarm will still ring when you get close."
+    "Tracking active. Distance updates below. You can lock the phone — " +
+    "the alarm still rings when you get close."
   );
+
+  // Best-effort extras; never block the journey on these.
+  TravelReminder.requestNotificationPermission().then(applyNativeState).catch(() => {});
+  TravelReminder.requestBackgroundLocationPermission().then(applyNativeState).catch(() => {});
 }
 
 async function startTracking(fromRestore) {
@@ -831,11 +871,13 @@ el.radius.addEventListener("input", () => {
   }
 });
 
-map.on("click", (e) => {
-  setDestination(e.latlng.lat, e.latlng.lng, "Pinned location");
-  el.search.value = "";
-  el.results.hidden = true;
-});
+if (map) {
+  map.on("click", (e) => {
+    setDestination(e.latlng.lat, e.latlng.lng, "Pinned location");
+    el.search.value = "";
+    el.results.hidden = true;
+  });
+}
 
 el.startBtn.addEventListener("click", () => startTracking(false));
 el.stopBtn.addEventListener("click", stopTracking);

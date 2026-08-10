@@ -46,12 +46,14 @@ public class ArrivalService extends Service implements LocationListener {
     private static final int NOTIF_TRACKING = 7311;
     private static final int REQ_PING = 7312;
 
-    private static final long GPS_MIN_TIME_MS = 2_000L;
-    private static final long NETWORK_MIN_TIME_MS = 15_000L;
+    private static final long GPS_MIN_TIME_MS = 1_000L;
+    private static final long NETWORK_MIN_TIME_MS = 5_000L;
     /** How often we check that fixes are still arriving. */
-    private static final long SELF_CHECK_MS = 30_000L;
+    private static final long SELF_CHECK_MS = 15_000L;
+    /** Re-register sooner before the first fix; then use the longer stale window. */
+    private static final long STALE_BEFORE_FIRST_FIX_MS = 20_000L;
     /** If no fix arrives within this window, tear down and re-register the providers. */
-    private static final long STALE_FIX_MS = 90_000L;
+    private static final long STALE_FIX_MS = 60_000L;
     /** Wake-up alarm interval, so Doze can never park us for long. */
     private static final long PING_INTERVAL_MS = 120_000L;
     /** Fixes vaguer than this are shown but never used to fire the alarm. */
@@ -63,7 +65,9 @@ public class ArrivalService extends Service implements LocationListener {
     private LocationManager locationManager;
     private PowerManager.WakeLock wakeLock;
     private boolean listening = false;
+    private boolean receivedFix = false;
     private long lastFixElapsed = 0L;
+    private int activeProviders = 0;
     private String lastNotificationText = null;
 
     public static void start(Context ctx) {
@@ -120,6 +124,7 @@ public class ArrivalService extends Service implements LocationListener {
             // keeps ringing until the user stops it.
             AlarmRinger.start(this, Trip.getName(this), Trip.getDistance(this));
         } else {
+            receivedFix = Trip.hasFix(this);
             startListening();
             handler.removeCallbacks(selfCheck);
             handler.postDelayed(selfCheck, SELF_CHECK_MS);
@@ -162,19 +167,31 @@ public class ArrivalService extends Service implements LocationListener {
         }
         stopListening();
 
+        activeProviders = 0;
         requestProvider(LocationManager.GPS_PROVIDER, GPS_MIN_TIME_MS);
         requestProvider(LocationManager.NETWORK_PROVIDER, NETWORK_MIN_TIME_MS);
+        requestProvider(LocationManager.PASSIVE_PROVIDER, GPS_MIN_TIME_MS);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             requestProvider(LocationManager.FUSED_PROVIDER, GPS_MIN_TIME_MS);
         }
-        listening = true;
-        lastFixElapsed = SystemClock.elapsedRealtime();
+
+        listening = activeProviders > 0;
+        // Do not pretend we already have a fresh fix — that delayed the self-check
+        // restart and left the UI stuck on "—" when providers failed to register.
+        if (!receivedFix) lastFixElapsed = 0L;
+
+        if (activeProviders == 0) {
+            updateNotification("Waiting for GPS — turn on Location / High accuracy");
+            Log.w(TAG, "No location providers accepted the request");
+        }
 
         Location seed = bestLastKnownLocation();
         if (seed != null) {
             // Seeded fixes can be minutes old, so they update the display but are
             // never allowed to fire the alarm.
             handleLocation(seed, false);
+        } else {
+            updateNotification("Getting your location…");
         }
     }
 
@@ -182,6 +199,7 @@ public class ArrivalService extends Service implements LocationListener {
         try {
             if (!locationManager.isProviderEnabled(provider)) return;
             locationManager.requestLocationUpdates(provider, minTimeMs, 0f, this, Looper.getMainLooper());
+            activeProviders++;
         } catch (SecurityException e) {
             Log.w(TAG, "No permission for provider " + provider, e);
         } catch (Throwable t) {
@@ -197,6 +215,7 @@ public class ArrivalService extends Service implements LocationListener {
             }
         }
         listening = false;
+        activeProviders = 0;
     }
 
     private Location bestLastKnownLocation() {
@@ -235,8 +254,10 @@ public class ArrivalService extends Service implements LocationListener {
         if (location == null || !Trip.isActive(this)) return;
 
         lastFixElapsed = SystemClock.elapsedRealtime();
+        receivedFix = true;
 
         float accuracy = location.hasAccuracy() ? location.getAccuracy() : -1f;
+        float speed = location.hasSpeed() ? location.getSpeed() : -1f;
         float[] result = new float[1];
         Location.distanceBetween(
                 location.getLatitude(), location.getLongitude(),
@@ -245,7 +266,7 @@ public class ArrivalService extends Service implements LocationListener {
         );
         float distance = result[0];
 
-        Trip.setLastFix(this, location.getLatitude(), location.getLongitude(), accuracy, distance);
+        Trip.setLastFix(this, location.getLatitude(), location.getLongitude(), accuracy, distance, speed);
         UpdateBus.publish("location");
 
         boolean accurateEnough = accuracy < 0 || accuracy <= MAX_TRIGGER_ACCURACY_M;
@@ -271,7 +292,11 @@ public class ArrivalService extends Service implements LocationListener {
         @Override
         public void run() {
             if (!Trip.isActive(ArrivalService.this) || Trip.isTriggered(ArrivalService.this)) return;
-            if (!listening || SystemClock.elapsedRealtime() - lastFixElapsed > STALE_FIX_MS) {
+            long staleWindow = receivedFix ? STALE_FIX_MS : STALE_BEFORE_FIRST_FIX_MS;
+            long age = lastFixElapsed == 0L
+                    ? Long.MAX_VALUE
+                    : SystemClock.elapsedRealtime() - lastFixElapsed;
+            if (!listening || activeProviders == 0 || age > staleWindow) {
                 Log.w(TAG, "No location fixes recently — restarting location updates");
                 startListening();
             }
